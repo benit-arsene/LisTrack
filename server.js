@@ -2552,13 +2552,13 @@ app.get("/api/app-summary", requireAuth, async (req, res) => {
     const referenceDate =
       req.query.date || new Date().toISOString().slice(0, 10);
 
-    if (!["week", "month", "7days", "30days", "custom"].includes(period)) {
+    if (!["day", "week", "month", "7days", "30days", "custom"].includes(period)) {
       return res
         .status(400)
         .json({
           status: "error",
           message:
-            "Invalid period. Use 'week', 'month', '7days', '30days', or 'custom'.",
+            "Invalid period. Use 'day', 'week', 'month', '7days', '30days', or 'custom'.",
         });
     }
 
