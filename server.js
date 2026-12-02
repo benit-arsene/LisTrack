@@ -242,8 +242,19 @@ app.get("/lisTrack-extension.zip", (req, res, next) => {
 // legacy /dashboard?user=... link — bounces straight back to the landing page.
 
 const manifest = require("./manifest.json");
-const OAUTH_CLIENT_ID =
-  (manifest.oauth2 && manifest.oauth2.client_id) || "";
+// The extension and desktop clients are trusted; unrelated token audiences
+// remain rejected by verifyGoogleAccessToken.
+const DESKTOP_OAUTH_CLIENT_ID =
+  "268748947158-49un9sds3vtc755kbnnn1e01sn4gschu.apps.googleusercontent.com";
+const OAUTH_CLIENT_IDS = new Set(
+  [
+    (manifest.oauth2 && manifest.oauth2.client_id) || "",
+    DESKTOP_OAUTH_CLIENT_ID,
+    ...(process.env.ADDITIONAL_OAUTH_CLIENT_IDS || "").split(","),
+  ]
+    .map((clientId) => clientId.trim())
+    .filter(Boolean),
+);
 const LANDING_URL =
   process.env.LANDING_URL || "https://listrack-2.onrender.com/";
 const SESSION_COOKIE = "lisTrackSession";
@@ -450,9 +461,9 @@ async function verifyGoogleAccessToken(accessToken) {
     }
 
     // The token must have been issued to OUR OAuth client (extension client_id).
-    if (OAUTH_CLIENT_ID && info.aud !== OAUTH_CLIENT_ID) {
+    if (OAUTH_CLIENT_IDS.size > 0 && !OAUTH_CLIENT_IDS.has(info.aud)) {
       console.warn(
-        `[auth] Token audience mismatch: expected ${OAUTH_CLIENT_ID}, got ${info.aud}`,
+        `[auth] Token audience mismatch: expected one of ${[...OAUTH_CLIENT_IDS].join(", ")}, got ${info.aud}`,
       );
       cacheTokenFailure(token);
       return null;
