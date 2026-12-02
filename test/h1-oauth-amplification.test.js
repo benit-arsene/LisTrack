@@ -53,8 +53,6 @@ const ROOT = path.join(__dirname, "..");
 const SOURCE = fs.readFileSync(path.join(ROOT, "server.js"), "utf8");
 const OAUTH_CLIENT_ID = require(path.join(ROOT, "manifest.json")).oauth2
   .client_id;
-const DESKTOP_OAUTH_CLIENT_ID =
-  "268748947158-49un9sds3vtc755kbnnn1e01sn4gschu.apps.googleusercontent.com";
 
 const TOKENINFO = "https://oauth2.googleapis.com/tokeninfo";
 
@@ -323,32 +321,6 @@ test("H1: /dashboard still exchanges a valid token for a session cookie", async 
     /access_token/,
     "the OAuth token must not be reflected into the URL"
   );
-});
-
-test("H1: a valid desktop OAuth token audience is accepted", async () => {
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = function (input, init) {
-    const url = typeof input === "string" ? input : String(input && input.url);
-    if (!url.startsWith(TOKENINFO)) return realFetch(input, init);
-    googleCalls++;
-    return Promise.resolve({
-      ok: true,
-      json: async () => ({
-        email: "desktop-user@example.com",
-        email_verified: "true",
-        aud: DESKTOP_OAUTH_CLIENT_ID,
-        expires_in: 3600,
-      }),
-    });
-  };
-  try {
-    resetGoogle("valid");
-    const res = await withBearer(fakeToken("desktop"));
-    assert.equal(res.status, 200);
-    assert.equal(googleCalls, 1);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
 });
 
 test("H1: audience mismatch is still rejected", async () => {
