@@ -10,6 +10,12 @@ LisTrack server. Designed for non-technical users:
 * One-click Google sign-in
 * Silently uploads application usage to the server
 
+Architecture:
+  * pystray runs on the MAIN thread (owns the Windows tray message loop)
+  * tkinter shows the sign-in window when no account is connected
+  * Tracking, flushing, and OAuth all run in background daemon threads
+  * Native Windows MessageBoxW is used for errors from background threads
+
 Requirements:
     pip install pygetwindow requests pystray pillow google-auth-oauthlib google-auth
 """
@@ -24,6 +30,7 @@ import webbrowser
 import tkinter as tk
 from tkinter import ttk, messagebox
 from datetime import datetime, timezone
+import ctypes
 
 try:
     import pygetwindow as gw
@@ -56,27 +63,25 @@ API_BASE = SERVER_URL + "/api"
 FLUSH_INTERVAL = int(os.environ.get("LISTRACK_FLUSH_INTERVAL", "30"))
 POLL_INTERVAL = float(os.environ.get("LISTRACK_POLL_INTERVAL", "1.0"))
 
-# OAuth2 client config — same client_id as the Chrome extension
-GOOGLE_CLIENT_ID = "268748947158-7djicsjlgiapan6q9u63h5ljo248rgbv.apps.googleusercontent.com"
-GOOGLE_CLIENT_SECRET = ""  # installed apps don't use a secret with oob flow
+GOOGLE_CLIENT_ID = "268748947158-49un9sds3vtc755kbnnn1e01sn4gschu.apps.googleusercontent.com"
+GOOGLE_CLIENT_SECRET = os.environ.get("LISTRACK_GOOGLE_CLIENT_SECRET")
 GOOGLE_SCOPES = ["https://www.googleapis.com/auth/userinfo.email"]
 
 CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".lisTrack")
-CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 TOKEN_FILE = os.path.join(CONFIG_DIR, "token.json")
+OAUTH_CLIENT_FILE = os.path.join(CONFIG_DIR, "client_secrets.json")
 
 IGNORED_APPS = {
     "", "desktop", "program manager", "task switching", "start",
     "windows explorer", "explorer.exe",
 }
 
-# ─── State ──────────────────────────────────────────────────────────────────
+# ─── Global State ───────────────────────────────────────────────────────────
 running = True
 tracker_thread = None
+flush_thread = None
 icon = None
-root_window = None
-
-credentials = None  # google.oauth2.credentials.Credentials
+credentials = None
 
 
 # ─── Config / Token Helpers ─────────────────────────────────────────────────
@@ -91,8 +96,6 @@ def load_token():
     if not os.path.exists(TOKEN_FILE):
         return None
     try:
-        with open(TOKEN_FILE, "r") as f:
-            data = json.load(f)
         credentials = Credentials.from_authorized_user_file(TOKEN_FILE, GOOGLE_SCOPES)
         return credentials
     except Exception:
@@ -116,6 +119,35 @@ def clear_token():
             os.remove(TOKEN_FILE)
     except Exception:
         pass
+
+
+def load_oauth_client_config():
+    if os.path.exists(OAUTH_CLIENT_FILE):
+        with open(OAUTH_CLIENT_FILE, "r", encoding="utf-8") as f:
+            client_config = json.load(f)
+        installed = client_config.get("installed")
+        if not isinstance(installed, dict):
+            raise ValueError("The OAuth client file must contain an 'installed' client.")
+        if installed.get("client_id") != GOOGLE_CLIENT_ID:
+            raise ValueError("The OAuth client file does not match this LisTrack build.")
+        if not installed.get("client_secret"):
+            raise ValueError("The OAuth client file is missing its client_secret.")
+        return client_config
+
+    if GOOGLE_CLIENT_SECRET:
+        return {
+            "installed": {
+                "client_id": GOOGLE_CLIENT_ID,
+                "client_secret": GOOGLE_CLIENT_SECRET,
+                "auth_uri": "https://accounts.google.com/o/oauth2/v2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "redirect_uris": ["http://127.0.0.1"],
+            }
+        }
+
+    raise FileNotFoundError(
+        f"Download the Desktop OAuth client JSON and save it as {OAUTH_CLIENT_FILE}"
+    )
 
 
 def get_access_token():
@@ -146,7 +178,7 @@ def authed_headers():
 
 # ─── Tracking Logic ─────────────────────────────────────────────────────────
 
-app_usage = {}   # app_name -> duration_ms
+app_usage = {}
 lock = threading.Lock()
 current_app = None
 current_app_start = None
@@ -208,6 +240,8 @@ def flush_to_server():
             elif resp.status_code == 401:
                 print("[lisTrack] Token invalid — signing out")
                 clear_token()
+                if icon:
+                    icon.title = "LisTrack — Not signed in"
                 break
             else:
                 print(f"[lisTrack] Server returned {resp.status_code} for {payload['app_name']}")
@@ -258,7 +292,7 @@ def tracking_loop():
 
 
 def start_tracking():
-    global tracker_thread
+    global tracker_thread, flush_thread
     if tracker_thread and tracker_thread.is_alive():
         return
     tracker_thread = threading.Thread(target=tracking_loop, daemon=True)
@@ -270,33 +304,47 @@ def start_tracking():
 # ─── OAuth Login ────────────────────────────────────────────────────────────
 
 def do_oauth_login():
-    """Run the Google OAuth installed-app flow in a background thread."""
+    """Run the Google OAuth installed-app flow (background thread)."""
     if InstalledAppFlow is None:
-        messagebox.showerror(
-            "Missing dependency",
+        ctypes.windll.user32.MessageBoxW(
+            0,
             "google-auth-oauthlib is not installed. Please reinstall LisTrack.",
+            "Missing dependency",
+            0x10,
         )
         return False
 
     try:
         flow = InstalledAppFlow.from_client_config(
-            {
-                "installed": {
-                    "client_id": GOOGLE_CLIENT_ID,
-                    "client_secret": GOOGLE_CLIENT_SECRET,
-                    "auth_uri": "https://accounts.google.com/o/oauth2/v2/auth",
-                    "token_uri": "https://oauth2.googleapis.com/token",
-                    "redirect_uris": ["urn:ietf:wg:oauth:2.0:oob", "http://localhost"],
-                }
-            },
+            load_oauth_client_config(),
             scopes=GOOGLE_SCOPES,
+            autogenerate_code_verifier=True,
         )
-        # Run local server flow — opens browser automatically
-        creds = flow.run_local_server(port=0, open_browser=True, success_message="You are signed in to LisTrack. You can close this window.")
+        creds = flow.run_local_server(host="127.0.0.1", port=0, open_browser=True,
+                                      success_message="You are signed in to LisTrack. You can close this window.")
         save_token(creds)
+
+        # Update tray title (pystray is thread-safe for this)
+        if icon:
+            icon.title = "LisTrack — Signed in"
+
+        # Show success via native message box (thread-safe)
+        ctypes.windll.user32.MessageBoxW(
+            0,
+            "Signed in successfully! LisTrack is now tracking your application usage.",
+            "LisTrack",
+            0x40,
+        )
+
+        start_tracking()
         return True
     except Exception as e:
-        messagebox.showerror("Sign-in failed", str(e))
+        ctypes.windll.user32.MessageBoxW(
+            0,
+            f"Sign-in failed:\n\n{e}",
+            "Sign-in failed",
+            0x10,
+        )
         return False
 
 
@@ -310,74 +358,56 @@ def create_tray_image():
     return image
 
 
-def tray_open_dashboard():
+def tray_open_dashboard(icon, item):
+    """Pystray callback — runs on the main thread."""
     token = get_access_token()
     if not token:
-        show_login()
+        _show_login()
         return
     webbrowser.open(f"{SERVER_URL}/dashboard?access_token={token}")
 
 
-def tray_logout():
-    clear_token()
-    if icon:
-        icon.title = "LisTrack — Not signed in"
+def tray_toggle_auth(icon, item):
+    """Pystray callback — runs on the main thread."""
+    if get_access_token():
+        clear_token()
+        if icon:
+            icon.title = "LisTrack — Not signed in"
+        ctypes.windll.user32.MessageBoxW(
+            0,
+            "Signed out.",
+            "LisTrack",
+            0x40,
+        )
+    else:
+        _show_login()
 
 
-def tray_exit():
-    global running, icon
+def tray_exit(icon, item):
+    """Pystray callback — runs on the main thread."""
+    global running
     running = False
     try:
-        if icon:
-            icon.stop()
-    except Exception:
-        pass
-    try:
-        root_window.quit()
-        root_window.destroy()
+        icon.stop()
     except Exception:
         pass
     os._exit(0)
 
 
-def tray_setup(icon_obj):
-    global icon
-    icon = icon_obj
-    icon.title = "LisTrack"
-    icon.menu = pystray.Menu(
-        pystray.MenuItem("Open Dashboard", lambda _: tray_open_dashboard()),
-        pystray.MenuItem("Sign in / Sign out", lambda _: toggle_auth()),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Exit", lambda _: tray_exit()),
-    )
-
-
-def toggle_auth():
-    if get_access_token():
-        tray_logout()
-    else:
-        show_login()
-
-
-def show_login():
-    """Show the login window (or bring it to front)."""
-    global root_window
-    if root_window is None:
-        root_window = tk.Tk()
-        root_window.withdraw()  # Hide the root, we use Toplevel
-
-    login_win = tk.Toplevel(root_window)
-    login_win.title("LisTrack — Sign in")
-    login_win.geometry("400x300")
-    login_win.resizable(False, False)
+def _show_login():
+    """Show the sign-in window."""
+    root = tk.Tk()
+    root.title("LisTrack — Sign in")
+    root.geometry("400x320")
+    root.resizable(False, False)
 
     # Center on screen
-    login_win.update_idletasks()
-    x = (login_win.winfo_screenwidth() // 2) - 200
-    y = (login_win.winfo_screenheight() // 2) - 150
-    login_win.geometry(f"400x300+{x}+{y}")
+    root.update_idletasks()
+    x = (root.winfo_screenwidth() // 2) - 200
+    y = (root.winfo_screenheight() // 2) - 160
+    root.geometry(f"400x320+{x}+{y}")
 
-    frame = ttk.Frame(login_win, padding="30")
+    frame = ttk.Frame(root, padding="30")
     frame.pack(fill=tk.BOTH, expand=True)
 
     ttk.Label(frame, text="LisTrack", font=("Segoe UI", 16, "bold")).pack(pady=(0, 10))
@@ -389,70 +419,85 @@ def show_login():
     ).pack(pady=(0, 25))
 
     def on_signin():
-        login_win.destroy()
-        threading.Thread(target=lambda: do_oauth_login(), daemon=True).start()
+        root.destroy()
+        threading.Thread(target=do_oauth_login, daemon=True).start()
 
     btn = ttk.Button(frame, text="Sign in with Google", command=on_signin)
     btn.pack(pady=(0, 10), ipady=5, ipadx=10)
 
     ttk.Label(
         frame,
-        text="LisTrack is running in the background.\nIt tracks which apps you use and for how long.",
+        text="LisTrack runs in the background.\nIt tracks which apps you use and for how long.",
         wraplength=340,
         justify="center",
         font=("Segoe UI", 9),
         foreground="gray",
     ).pack(pady=(20, 0))
 
-    login_win.transient(root_window)
-    login_win.grab_set()
-    root_window.wait_window(login_win)
+    root.mainloop()
 
 
 # ─── Main ───────────────────────────────────────────────────────────────────
 
 def main():
-    global running
+    global running, icon
 
     if requests is None or gw is None or pystray is None:
-        print("Missing dependencies. Run: pip install pygetwindow requests pystray pillow")
+        ctypes.windll.user32.MessageBoxW(
+            0,
+            "Missing dependencies. Please reinstall LisTrack or run:\n"
+            "pip install pygetwindow requests pystray pillow",
+            "LisTrack — Startup Error",
+            0x10,
+        )
         sys.exit(1)
 
     # Load existing token if any
     load_token()
 
-    # Start tracking if signed in
-    if get_access_token():
-        start_tracking()
-
     # Set up system tray
     tray_image = create_tray_image()
-    tray_icon = pystray.Icon("lisTrack", tray_image, "LisTrack", menu=pystray.Menu(
-        pystray.MenuItem("Open Dashboard", lambda _: tray_open_dashboard()),
-        pystray.MenuItem("Sign in / Sign out", lambda _: toggle_auth()),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Exit", lambda _: tray_exit()),
-    ))
+    tray_icon = pystray.Icon(
+        "lisTrack",
+        tray_image,
+        "LisTrack",
+        menu=pystray.Menu(
+            pystray.MenuItem("Open Dashboard", tray_open_dashboard),
+            pystray.MenuItem("Sign in / Sign out", tray_toggle_auth),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Exit", tray_exit),
+        ),
+    )
+    icon = tray_icon
 
-    # Run tray in a thread so it doesn't block
-    tray_thread = threading.Thread(target=tray_icon.run, daemon=True)
-    tray_thread.start()
-
-    # Show login if not signed in
-    if not get_access_token():
-        # Small delay so tray appears first
-        root_window = tk.Tk()
-        root_window.withdraw()
-        root_window.after(500, show_login)
-        root_window.mainloop()
+    # Set initial tray title
+    if get_access_token():
+        icon.title = "LisTrack — Signed in"
+        start_tracking()
     else:
-        # Keep the process alive
-        try:
-            while running:
-                time.sleep(1)
-        except KeyboardInterrupt:
-            tray_exit()
+        icon.title = "LisTrack — Not signed in"
+        _show_login()
+
+    # pystray runs on the MAIN thread and blocks here
+    tray_icon.run()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        import traceback
+        tb = traceback.format_exc()
+        try:
+            ensure_config_dir()
+            with open(os.path.join(CONFIG_DIR, "error.log"), "a") as f:
+                f.write(f"[{datetime.now(timezone.utc).isoformat()}] {e}\n{tb}\n")
+        except Exception:
+            pass
+        ctypes.windll.user32.MessageBoxW(
+            0,
+            f"LisTrack failed to start:\n\n{e}",
+            "LisTrack — Startup Error",
+            0x10,
+        )
+        sys.exit(1)
