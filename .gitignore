@@ -34,3 +34,9 @@ yarn-error.log*
 .idea/
 *.swp
 *.swo
+
+#NEW
+
+*.txt
+/.kilo
+*.pyc

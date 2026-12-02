@@ -698,6 +698,20 @@ function normalizeDomain(raw) {
   return hostname;
 }
 
+/**
+ * Normalize an application name for storage/display.
+ * Unlike domains, app names are free-form (e.g. "Visual Studio Code", "Chrome").
+ * We trim, collapse internal whitespace, and lowercase for dedup/grouping.
+ * The original casing is preserved for display elsewhere if needed.
+ */
+function normalizeAppName(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  // Collapse multiple spaces and lowercase for grouping/dedup
+  return trimmed.replace(/\s+/g, " ").toLowerCase();
+}
+
 // ─── SQLite Driver (sql.js — pure JS, no native compilation) ────────────────
 
 async function createSqliteDriver() {
@@ -793,6 +807,40 @@ async function createSqliteDriver() {
           );
         }
       } catch (_) {}
+
+      // Migration: add type and app_name columns for application tracking
+      try {
+        const stInfo = db.exec("PRAGMA table_info('screen_time')");
+        const stCols = stInfo[0]?.values?.map((v) => v[1]) || [];
+        if (!stCols.includes("type")) {
+          db.run(
+            "ALTER TABLE screen_time ADD COLUMN type TEXT NOT NULL DEFAULT 'website'",
+          );
+          console.log(
+            "[db] SQLite migration: added type column to screen_time",
+          );
+        }
+        if (!stCols.includes("app_name")) {
+          db.run(
+            "ALTER TABLE screen_time ADD COLUMN app_name TEXT NOT NULL DEFAULT ''",
+          );
+          console.log(
+            "[db] SQLite migration: added app_name column to screen_time",
+          );
+        }
+        // Index on type + app_name for fast app lookups
+        db.run(
+          "CREATE INDEX IF NOT EXISTS idx_screen_time_type_app ON screen_time(type, app_name)",
+        );
+        db.run(
+          "CREATE INDEX IF NOT EXISTS idx_screen_time_user_type ON screen_time(user_id, type)",
+        );
+      } catch (err) {
+        console.error(
+          "[db] SQLite migration error (type/app_name):",
+          err.message,
+        );
+      }
 
       // Migration: add user_id column to daily_goals
       try {
@@ -1125,6 +1173,45 @@ async function createPostgresDriver(connectionString) {
         }
       } catch (_) {}
 
+      // Migration: add type and app_name columns for application tracking
+      try {
+        const colResult = await pool.query(`
+          SELECT column_name FROM information_schema.columns
+          WHERE table_name = 'screen_time' AND column_name = 'type'
+        `);
+        if (colResult.rows.length === 0) {
+          await pool.query(
+            `ALTER TABLE screen_time ADD COLUMN type TEXT NOT NULL DEFAULT 'website'`,
+          );
+          console.log(
+            "[db] PostgreSQL migration: added type column to screen_time",
+          );
+        }
+        const appColResult = await pool.query(`
+          SELECT column_name FROM information_schema.columns
+          WHERE table_name = 'screen_time' AND column_name = 'app_name'
+        `);
+        if (appColResult.rows.length === 0) {
+          await pool.query(
+            `ALTER TABLE screen_time ADD COLUMN app_name TEXT NOT NULL DEFAULT ''`,
+          );
+          console.log(
+            "[db] PostgreSQL migration: added app_name column to screen_time",
+          );
+        }
+        await pool.query(
+          `CREATE INDEX IF NOT EXISTS idx_screen_time_type_app ON screen_time(type, app_name)`,
+        );
+        await pool.query(
+          `CREATE INDEX IF NOT EXISTS idx_screen_time_user_type ON screen_time(user_id, type)`,
+        );
+      } catch (err) {
+        console.error(
+          "[db] PostgreSQL migration error (type/app_name):",
+          err.message,
+        );
+      }
+
       // Migration: ensure indexes exist for new columns
       try {
         await pool.query(
@@ -1244,6 +1331,8 @@ const sql_schema = `
     path            TEXT NOT NULL DEFAULT '/',
     durationSeconds REAL NOT NULL,
     timestamp       TEXT NOT NULL,
+    type            TEXT NOT NULL DEFAULT 'website',
+    app_name        TEXT NOT NULL DEFAULT '',
     seq_id          TEXT DEFAULT NULL,
     recovered       INTEGER NOT NULL DEFAULT 0,
     ingested_at     TEXT NOT NULL DEFAULT (datetime('now'))
@@ -1296,6 +1385,8 @@ const sql_schema_pg = `
     path            TEXT NOT NULL DEFAULT '/',
     "durationSeconds" DOUBLE PRECISION NOT NULL,
     timestamp       TIMESTAMP NOT NULL,
+    type            TEXT NOT NULL DEFAULT 'website',
+    app_name        TEXT NOT NULL DEFAULT '',
     seq_id          TEXT DEFAULT NULL,
     recovered       BOOLEAN NOT NULL DEFAULT FALSE,
     ingested_at     TIMESTAMP NOT NULL DEFAULT NOW()
@@ -1474,11 +1565,68 @@ async function insertScreenTimeLog(entry) {
 }
 
 /**
+ * Insert an application usage log entry into storage with deduplication.
+ * Mirrors insertScreenTimeLog but stores type='application' and the app name
+ * in app_name (domain is left empty for apps).
+ */
+async function insertAppTimeLog(entry) {
+  const userId = entry.userId || "";
+
+  if (entry.seq_id != null) {
+    const result = await driver.run(
+      `INSERT INTO screen_time (user_id, domain, path, "durationSeconds", "timestamp", type, app_name, seq_id, recovered)
+       VALUES (?, '', '', ?, ?, 'application', ?, ?, ?)
+       ON CONFLICT(user_id, seq_id) DO NOTHING`,
+      [
+        userId,
+        entry.durationSeconds,
+        entry.timestamp,
+        entry.app_name,
+        entry.seq_id,
+        driver.isPostgres ? !!entry.recovered : entry.recovered ? 1 : 0,
+      ],
+    );
+
+    if (result.changes === 0) {
+      const existing = await driver.get(
+        `SELECT id FROM screen_time WHERE user_id = ? AND seq_id = ?`,
+        [userId, entry.seq_id],
+      );
+      if (existing) {
+        console.log(
+          `[app-time] Dedup: seq_id ${entry.seq_id} already exists (id=${existing.id})`,
+        );
+      }
+      entry._id = existing ? existing.id : null;
+      return entry;
+    }
+
+    entry._id = result.lastInsertRowid;
+    return entry;
+  }
+
+  const result = await driver.run(
+    `INSERT INTO screen_time (user_id, domain, path, "durationSeconds", "timestamp", type, app_name, seq_id, recovered)
+     VALUES (?, '', '', ?, ?, 'application', ?, ?, ?)`,
+    [
+      userId,
+      entry.durationSeconds,
+      entry.timestamp,
+      entry.app_name,
+      null,
+      driver.isPostgres ? !!entry.recovered : entry.recovered ? 1 : 0,
+    ],
+  );
+  entry._id = result.lastInsertRowid;
+  return entry;
+}
+
+/**
  * Retrieve all screen-time logs from storage.
  */
 async function getAllScreenTimeLogs(userId) {
   const rows = await driver.all(
-    `SELECT id, domain, path, "durationSeconds", "timestamp", recovered, ingested_at
+    `SELECT id, domain, path, "durationSeconds", "timestamp", type, app_name, recovered, ingested_at
      FROM screen_time
      WHERE user_id = ?
      ORDER BY id DESC`,
@@ -1637,6 +1785,43 @@ async function getAggregatedByDomainForPeriod(startDate, endDate, userId) {
   );
   return rows.map((row) => ({
     domain: row.domain,
+    totalMinutes: Number(row.totalMinutes) || 0,
+  }));
+}
+
+/**
+ * Aggregate application usage grouped by app_name for a specific date.
+ */
+async function getAggregatedByAppForDate(date, userId) {
+  const dateValue = date || new Date().toISOString().slice(0, 10);
+  const rows = await driver.all(
+    `SELECT app_name, ROUND(CAST(SUM("durationSeconds") / 60.0 AS NUMERIC), 6) AS "totalMinutes"
+     FROM screen_time
+     WHERE date("timestamp") = ? AND user_id = ? AND type = 'application' AND app_name <> ''
+     GROUP BY app_name
+     ORDER BY "totalMinutes" DESC`,
+    [dateValue, userId || ""],
+  );
+  return rows.map((row) => ({
+    app_name: row.app_name,
+    totalMinutes: Number(row.totalMinutes) || 0,
+  }));
+}
+
+/**
+ * Aggregate application usage grouped by app_name for a date range.
+ */
+async function getAggregatedByAppForPeriod(startDate, endDate, userId) {
+  const rows = await driver.all(
+    `SELECT app_name, ROUND(CAST(SUM("durationSeconds") / 60.0 AS NUMERIC), 6) AS "totalMinutes"
+     FROM screen_time
+     WHERE date("timestamp") >= ? AND date("timestamp") <= ? AND user_id = ? AND type = 'application' AND app_name <> ''
+     GROUP BY app_name
+     ORDER BY "totalMinutes" DESC`,
+    [startDate, endDate, userId || ""],
+  );
+  return rows.map((row) => ({
+    app_name: row.app_name,
     totalMinutes: Number(row.totalMinutes) || 0,
   }));
 }
@@ -1997,6 +2182,94 @@ app.post("/api/screen-time", requireAuth, async (req, res) => {
   }
 });
 
+/**
+ * POST /api/app-time
+ * Accepts application usage payloads sent by the desktop app tracker.
+ * Body: { app_name, durationSeconds, timestamp, seq_id, recovered? }
+ */
+app.post("/api/app-time", requireAuth, async (req, res) => {
+  try {
+    let payload = req.body;
+
+    if (typeof payload === "string") {
+      try {
+        payload = JSON.parse(payload);
+      } catch (parseErr) {
+        return res.status(400).json({
+          status: "error",
+          message: "Invalid JSON in request body",
+        });
+      }
+    }
+
+    const userId = req.authenticatedUser;
+
+    if (!payload || !payload.app_name || !payload.durationSeconds) {
+      return res.status(400).json({
+        status: "error",
+        message: "Missing required fields: app_name, durationSeconds",
+        received: payload,
+      });
+    }
+
+    if (
+      typeof payload.durationSeconds !== "number" ||
+      payload.durationSeconds < 0
+    ) {
+      return res.status(400).json({
+        status: "error",
+        message: "durationSeconds must be a non-negative number",
+      });
+    }
+
+    if (payload.durationSeconds > 3600) {
+      return res.status(400).json({
+        status: "error",
+        message: "durationSeconds exceeds maximum allowed (3600)",
+      });
+    }
+
+    const appName = normalizeAppName(payload.app_name);
+    if (!appName) {
+      return res.status(400).json({
+        status: "error",
+        message: "app_name must be a non-empty string",
+      });
+    }
+
+    const entry = {
+      userId: userId,
+      app_name: appName,
+      durationSeconds: payload.durationSeconds,
+      timestamp: payload.timestamp || new Date().toISOString(),
+      seq_id: payload.seq_id != null ? String(payload.seq_id) : null,
+      recovered: payload.recovered === true,
+    };
+
+    await insertAppTimeLog(entry);
+
+    recordFirstVisitIfMissing(entry.userId, entry.timestamp);
+    cacheInvalidateUser(entry.userId);
+
+    console.log(
+      `[app-time] ${entry.app_name} — ${entry.durationSeconds}s` +
+        (entry.recovered ? " (recovered)" : ""),
+    );
+
+    return res.status(201).json({
+      status: "ok",
+      id: entry._id,
+      badgeMaxHours: BADGE_MAX_HOURS,
+      flushIntervalSeconds: FLUSH_INTERVAL_SECONDS,
+    });
+  } catch (err) {
+    console.error("[app-time] Error processing request:", err);
+    return res
+      .status(500)
+      .json({ status: "error", message: "Internal server error" });
+  }
+});
+
 // ─── Site Visits Route (Most Visited Sites) ───────────────────────────
 //
 // POST /api/site-visits
@@ -2251,6 +2524,89 @@ app.get("/api/summary", requireAuth, async (req, res) => {
     });
   } catch (err) {
     console.error("[summary] Error aggregating data:", err);
+    return res
+      .status(500)
+      .json({ status: "error", message: "Internal server error" });
+  }
+});
+
+/**
+ * GET /api/app-summary
+ * Returns aggregated application usage grouped by app_name for a date range.
+ * Query params: period, startDate, endDate, date
+ */
+app.get("/api/app-summary", requireAuth, async (req, res) => {
+  try {
+    const period = req.query.period || "week";
+    const referenceDate =
+      req.query.date || new Date().toISOString().slice(0, 10);
+
+    if (!["week", "month", "7days", "30days", "custom"].includes(period)) {
+      return res
+        .status(400)
+        .json({
+          status: "error",
+          message:
+            "Invalid period. Use 'week', 'month', '7days', '30days', or 'custom'.",
+        });
+    }
+
+    let start, end;
+    if (period === "custom") {
+      start = req.query.startDate;
+      end = req.query.endDate;
+      if (!start || !end) {
+        return res
+          .status(400)
+          .json({
+            status: "error",
+            message: "startDate and endDate are required for custom period",
+          });
+      }
+      if (
+        !/^\d{4}-\d{2}-\d{2}$/.test(start) ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(end)
+      ) {
+        return res
+          .status(400)
+          .json({
+            status: "error",
+            message: "Invalid date format. Use YYYY-MM-DD.",
+          });
+      }
+    } else {
+      if (referenceDate && !/^\d{4}-\d{2}-\d{2}$/.test(referenceDate)) {
+        return res
+          .status(400)
+          .json({
+            status: "error",
+            message: "Invalid date format. Use YYYY-MM-DD.",
+          });
+      }
+      const range = getPeriodRange(referenceDate, period);
+      start = range.start;
+      end = range.end;
+    }
+
+    const userId = req.authenticatedUser;
+
+    const apps = await getAggregatedByAppForPeriod(start, end, userId);
+
+    const totalMinutes = apps.reduce((sum, a) => sum + a.totalMinutes, 0);
+    const totalApps = apps.length;
+    const topApp = apps.length > 0 ? apps[0].app_name : null;
+
+    return res.json({
+      period,
+      startDate: start,
+      endDate: end,
+      totalApps,
+      totalMinutes: Math.round(totalMinutes * 100) / 100,
+      topApp,
+      apps,
+    });
+  } catch (err) {
+    console.error("[app-summary] Error aggregating data:", err);
     return res
       .status(500)
       .json({ status: "error", message: "Internal server error" });
@@ -2744,6 +3100,16 @@ const SEED_GOALS = [
   { domain: "github.com", max_minutes: 45 },
 ];
 
+const SEED_APPS = [
+  { app_name: "Visual Studio Code", duration: 14400 },
+  { app_name: "Google Chrome", duration: 10800 },
+  { app_name: "Slack", duration: 7200 },
+  { app_name: "Spotify", duration: 5400 },
+  { app_name: "Microsoft Teams", duration: 3600 },
+  { app_name: "Postman", duration: 1800 },
+  { app_name: "Discord", duration: 2700 },
+];
+
 /**
  * POST /api/seed
  * Generates sample screen-time data and goals for local development testing.
@@ -2811,6 +3177,42 @@ app.post("/api/seed", requireAuth, async (req, res) => {
       }
     }
 
+    // Generate sample application usage data
+    let appTimeCount = 0;
+    for (let dayOffset = 6; dayOffset >= 0; dayOffset--) {
+      const date = new Date(now);
+      date.setDate(date.getDate() - dayOffset);
+
+      const dayFactor = 0.5 + Math.random() * 1.0;
+
+      for (const app of SEED_APPS) {
+        if (Math.random() < 0.2) continue;
+
+        const randomVariation = 0.7 + Math.random() * 0.6;
+        const seconds = Math.round(app.duration * dayFactor * randomVariation);
+
+        if (seconds < 10) continue;
+
+        const hour = Math.floor(Math.random() * 14) + 8; // 8am to 10pm
+        const minute = Math.floor(Math.random() * 60);
+        date.setHours(hour, minute, 0, 0);
+        const timestamp = date.toISOString();
+
+        await driver.run(
+          `INSERT INTO screen_time (user_id, domain, path, "durationSeconds", "timestamp", type, app_name, recovered)
+           VALUES (?, '', '', ?, ?, 'application', ?, ?)`,
+          [
+            userId,
+            seconds,
+            timestamp,
+            app.app_name,
+            driver.isPostgres ? false : 0,
+          ],
+        );
+        appTimeCount++;
+      }
+    }
+
     // Create sample goals for this user
     let goalCount = 0;
     for (const goal of SEED_GOALS) {
@@ -2822,7 +3224,7 @@ app.post("/api/seed", requireAuth, async (req, res) => {
     }
 
     console.log(
-      `[seed] Created ${screenTimeCount} screen-time records and ${goalCount} goals for user "${userId}"`,
+      `[seed] Created ${screenTimeCount} screen-time records, ${appTimeCount} app-time records and ${goalCount} goals for user "${userId}"`,
     );
 
     return res.status(201).json({
@@ -2830,6 +3232,7 @@ app.post("/api/seed", requireAuth, async (req, res) => {
       message: `Generated sample data for the past 7 days.`,
       stats: {
         screenTimeRecords: screenTimeCount,
+        appTimeRecords: appTimeCount,
         goals: goalCount,
         userId: userId,
         daysGenerated: 7,

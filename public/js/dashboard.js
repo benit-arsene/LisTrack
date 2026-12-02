@@ -171,6 +171,18 @@
       return formattedMain;
     }
 
+    /**
+     * Get a friendly display name for an application.
+     * e.g. "visual studio code" → "Visual Studio Code"
+     */
+    function getDisplayNameForApp(appName) {
+      if (!appName) return '—';
+      return appName
+        .split(' ')
+        .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+        .join(' ');
+    }
+
     // ─── Animated Counter ──────────────────────────────────────────────────
 
     function animateCounter(el, target, suffix = '') {
@@ -438,6 +450,9 @@
     let mvAbortController = null;
     let mvLastFetchId = 0;
 
+    // Applications state
+    let appVisibleCount = 10;
+
     // ─── Period Button Styling ──────────────────────────────────────────────
 
     function updatePeriodButtons() {
@@ -647,7 +662,195 @@
 
       list.innerHTML = '';
       list.appendChild(fragment);
-    }// ─── Period Helpers ─────────────────────────────────────────────────────
+    }
+
+    // ─── Applications Data Fetching ─────────────────────────────────────────
+
+    let appAbortController = null;
+    let appLastFetchId = 0;
+
+    async function fetchAppData() {
+      const list = document.getElementById('appList');
+      const emptyState = document.getElementById('appEmptyState');
+      if (!list || !emptyState) return;
+
+      if (appAbortController) {
+        appAbortController.abort();
+      }
+      appAbortController = new AbortController();
+      const fetchId = ++appLastFetchId;
+
+      list.innerHTML = '';
+      list.classList.add('hidden');
+      emptyState.classList.add('hidden');
+
+      const loadingHtml = `
+        <div class="px-6 py-8 text-center" id="appLoadingState">
+          <div class="inline-flex items-center gap-2 text-gray-500 dark:text-gray-400 text-sm">
+            <svg class="w-5 h-5 loading-spinner" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+            </svg>
+            <span>Loading applications...</span>
+          </div>
+        </div>
+      `;
+      list.insertAdjacentHTML('afterbegin', loadingHtml);
+      list.classList.remove('hidden');
+
+      try {
+        // Determine the date range from current period
+        let url;
+        if (currentPeriod === 'day') {
+          url = await apiUrl('/app-summary', { period: 'day', date: currentDate });
+        } else if (currentPeriod === 'custom') {
+          const params = new URLSearchParams();
+          params.set('period', 'custom');
+          if (customStartDate) params.set('startDate', customStartDate);
+          if (customEndDate) params.set('endDate', customEndDate);
+          url = API_BASE + '/app-summary?' + params.toString();
+        } else {
+          url = await apiUrl('/app-summary', { period: currentPeriod, date: currentDate });
+        }
+
+        const response = await fetch(url, { signal: appAbortController.signal });
+
+        if (fetchId !== appLastFetchId) return;
+
+        if (!response.ok) {
+          throw new Error('Server returned ' + response.status);
+        }
+
+        const data = await response.json();
+
+        if (fetchId !== appLastFetchId) return;
+
+        renderAppList(data);
+      } catch (err) {
+        if (err.name === 'AbortError' || fetchId !== appLastFetchId) return;
+        console.error('[App] Fetch error:', err);
+        list.innerHTML = '';
+        emptyState.classList.add('hidden');
+        list.classList.remove('hidden');
+        const errorHtml = `
+          <div class="px-6 py-8 text-center" id="appErrorState">
+            <div class="inline-flex items-center gap-2 text-red-500 dark:text-red-400 text-sm mb-2">
+              <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" />
+              </svg>
+              <span>Failed to load applications.</span>
+            </div>
+          </div>
+        `;
+        list.insertAdjacentHTML('afterbegin', errorHtml);
+      }
+    }
+
+    function renderAppList(data) {
+      const list = document.getElementById('appList');
+      const emptyState = document.getElementById('appEmptyState');
+      const countEl = document.getElementById('appCount');
+      const totalAppsEl = document.getElementById('totalApps');
+      const totalAppTimeEl = document.getElementById('totalAppTime');
+
+      if (!list || !emptyState) return;
+
+      // Remove loading/error state
+      document.getElementById('appLoadingState')?.remove();
+      document.getElementById('appErrorState')?.remove();
+
+      const apps = data.apps || [];
+      const totalMinutes = data.totalMinutes || 0;
+      const totalApps = data.totalApps || 0;
+
+      // Update metric cards
+      if (totalAppsEl) {
+        animateCounter(totalAppsEl, totalApps, '');
+      }
+      if (totalAppTimeEl) {
+        totalAppTimeEl.textContent = formatTime(totalMinutes) || '0 min';
+      }
+
+      if (countEl) {
+        countEl.textContent = totalApps > 10
+          ? `${totalApps} total · showing ${Math.min(appVisibleCount, apps.length)} of ${totalApps}`
+          : `${totalApps} app${totalApps !== 1 ? 's' : ''}`;
+      }
+
+      if (!apps || apps.length === 0) {
+        list.innerHTML = '';
+        list.classList.add('hidden');
+        emptyState.classList.remove('hidden');
+        return;
+      }
+
+      emptyState.classList.add('hidden');
+      list.classList.remove('hidden');
+
+      const maxMinutes = apps.length > 0 ? apps[0].totalMinutes : 0;
+      const visibleApps = apps.slice(0, appVisibleCount);
+
+      const fragment = document.createDocumentFragment();
+      visibleApps.forEach((item, index) => {
+        const displayName = getDisplayNameForApp(item.app_name);
+        const gradientClass = getGradientClass(index);
+
+        const row = document.createElement('div');
+        row.className = 'px-6 py-3 flex items-center gap-4 rank-item';
+        row.setAttribute('data-app', String(item.app_name));
+
+        // Rank
+        const rankEl = document.createElement('span');
+        rankEl.className = 'flex-shrink-0 w-6 text-sm font-semibold text-gray-300 dark:text-gray-600 text-right';
+        rankEl.textContent = String(index + 1);
+        row.appendChild(rankEl);
+
+        // App icon (generic app icon)
+        const icon = document.createElement('div');
+        icon.className = 'flex-shrink-0 w-8 h-8 rounded-lg bg-purple-100 dark:bg-purple-900/30 items-center justify-center text-purple-600 dark:text-purple-400 text-sm font-semibold';
+        icon.textContent = displayName.charAt(0).toUpperCase();
+        row.appendChild(icon);
+
+        // App name
+        const nameEl = document.createElement('span');
+        nameEl.className = 'flex-1 min-w-0 text-sm font-medium text-gray-900 dark:text-gray-100 truncate';
+        nameEl.textContent = displayName;
+        row.appendChild(nameEl);
+
+        // Time
+        const timeEl = document.createElement('span');
+        timeEl.className = 'flex-shrink-0 text-sm font-medium text-gray-600 dark:text-gray-400 ml-2 whitespace-nowrap';
+        timeEl.textContent = formatTime(item.totalMinutes);
+        row.appendChild(timeEl);
+
+        // Progress bar
+        const barContainer = document.createElement('div');
+        barContainer.className = 'relative w-full h-2 bg-gray-100 dark:bg-gray-700 rounded-full overflow-hidden flex-shrink-0 w-32';
+        const bar = document.createElement('div');
+        bar.className = 'progress-bar absolute inset-y-0 left-0 rounded-full ' + gradientClass;
+        const pct = maxMinutes > 0 ? (item.totalMinutes / maxMinutes) * 100 : 0;
+        bar.setAttribute('data-target', pct);
+        bar.style.width = '0%';
+        barContainer.appendChild(bar);
+        row.appendChild(barContainer);
+
+        fragment.appendChild(row);
+      });
+
+      list.innerHTML = '';
+      list.appendChild(fragment);
+
+      // Animate bars
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          list.querySelectorAll('.progress-bar').forEach((bar) => {
+            const target = parseFloat(bar.getAttribute('data-target') || '0');
+            bar.style.width = target + '%';
+          });
+        });
+      });
+    }
+
+    // ─── Period Helpers ─────────────────────────────────────────────────────
 
     function getTodayStr() { return new Date().toISOString().slice(0, 10); }
 
@@ -854,6 +1057,11 @@ updatePeriodButtons();
         }
 
         updateLastUpdated();
+
+        // Also fetch application data
+        if (!silent) {
+          void fetchAppData();
+        }
       } catch (err) {
         if (!silent) {
           loadingState.classList.add('hidden');
@@ -1470,6 +1678,9 @@ updatePeriodButtons();
 
       // Silently update goals only on Day view (no loading flicker)
       if (currentPeriod === 'day') fetchGoals({ silent: true });
+
+      // Silently update applications
+      void fetchAppData();
     }
 
     // ─── Full Render ────────────────────────────────────────────────────────
@@ -1595,6 +1806,9 @@ updatePeriodButtons();
       } else {
         goalsSection.style.display = 'none';
       }
+
+      // Fetch application data on full render
+      void fetchAppData();
     }
 
     function updateLastUpdated() {
@@ -1846,9 +2060,9 @@ updatePeriodButtons();
       });
 
       fetchData({ silent: false });
-      setInterval(() => { fetchData({ silent: true }); fetchMVData(); }, 15_000);
+      setInterval(() => { fetchData({ silent: true }); fetchMVData(); void fetchAppData(); }, 15_000);
       document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) { fetchData({ silent: true }); fetchMVData(); }
+        if (!document.hidden) { fetchData({ silent: true }); fetchMVData(); void fetchAppData(); }
       });
     });
   
