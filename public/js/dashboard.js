@@ -171,16 +171,12 @@
       return formattedMain;
     }
 
-    /**
-     * Get a friendly display name for an application.
-     * e.g. "visual studio code" → "Visual Studio Code"
-     */
+    function getAppIconUrl(appName) {
+      return window.LisTrackAppDisplay.getIconPath(appName);
+    }
+
     function getDisplayNameForApp(appName) {
-      if (!appName) return '—';
-      return appName
-        .split(' ')
-        .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-        .join(' ');
+      return window.LisTrackAppDisplay.getDisplayName(appName);
     }
 
     // ─── Animated Counter ──────────────────────────────────────────────────
@@ -804,10 +800,25 @@
         rankEl.textContent = String(index + 1);
         row.appendChild(rankEl);
 
-        // App icon (generic app icon)
+        // Show a known brand logo, keeping the initial as a fallback.
         const icon = document.createElement('div');
-        icon.className = 'flex-shrink-0 w-8 h-8 rounded-lg bg-purple-100 dark:bg-purple-900/30 items-center justify-center text-purple-600 dark:text-purple-400 text-sm font-semibold';
-        icon.textContent = displayName.charAt(0).toUpperCase();
+        icon.className = 'flex flex-shrink-0 w-8 h-8 rounded-lg bg-purple-100 dark:bg-purple-900/30 items-center justify-center text-purple-600 dark:text-purple-400 text-sm font-semibold overflow-hidden';
+        icon.setAttribute('aria-hidden', 'true');
+        const fallbackIcon = document.createElement('span');
+        fallbackIcon.textContent = displayName.charAt(0).toUpperCase();
+        icon.appendChild(fallbackIcon);
+
+        const iconUrl = getAppIconUrl(item.app_name);
+        if (iconUrl) {
+          const logo = document.createElement('img');
+          logo.alt = '';
+          logo.loading = 'lazy';
+          logo.className = 'w-5 h-5 object-contain';
+          logo.onload = () => fallbackIcon.remove();
+          logo.onerror = () => logo.remove();
+          icon.appendChild(logo);
+          logo.src = iconUrl;
+        }
         row.appendChild(icon);
 
         // App name

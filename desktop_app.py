@@ -28,6 +28,7 @@ import uuid
 import threading
 import webbrowser
 import tkinter as tk
+from ctypes import wintypes
 from tkinter import ttk, messagebox
 from datetime import datetime, timezone
 import ctypes
@@ -73,7 +74,7 @@ OAUTH_CLIENT_FILE = os.path.join(CONFIG_DIR, "client_secrets.json")
 
 IGNORED_APPS = {
     "", "desktop", "program manager", "task switching", "start",
-    "windows explorer", "explorer.exe",
+    "windows explorer", "explorer.exe", "listrack.exe", "python.exe", "pythonw.exe",
 }
 
 # ─── Global State ───────────────────────────────────────────────────────────
@@ -205,6 +206,65 @@ def get_active_window_title():
         return None
 
 
+def get_active_application_name():
+    if os.name != "nt":
+        return get_active_window_title()
+
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = (
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.DWORD),
+        )
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        kernel32.OpenProcess.argtypes = (
+            wintypes.DWORD,
+            wintypes.BOOL,
+            wintypes.DWORD,
+        )
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = (
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        )
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return get_active_window_title()
+
+        process_id = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
+        if not process_id.value:
+            return get_active_window_title()
+
+        process = kernel32.OpenProcess(0x1000, False, process_id.value)
+        if not process:
+            return get_active_window_title()
+
+        try:
+            path_buffer = ctypes.create_unicode_buffer(32768)
+            path_length = wintypes.DWORD(len(path_buffer))
+            if not kernel32.QueryFullProcessImageNameW(
+                process, 0, path_buffer, ctypes.byref(path_length)
+            ):
+                return get_active_window_title()
+            process_name = os.path.basename(path_buffer.value).lower()
+            if process_name == "applicationframehost.exe":
+                return get_active_window_title() or process_name
+            return process_name
+        finally:
+            kernel32.CloseHandle(process)
+    except (AttributeError, OSError):
+        return get_active_window_title()
+
+
 def flush_to_server():
     global app_usage
     with lock:
@@ -261,7 +321,7 @@ def tracking_loop():
 
     while running:
         now = time.time()
-        active = get_active_window_title()
+        active = get_active_application_name()
         app_name = normalize_app_name(active) if active else None
 
         with lock:
