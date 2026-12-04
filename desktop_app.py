@@ -74,7 +74,36 @@ OAUTH_CLIENT_FILE = os.path.join(CONFIG_DIR, "client_secrets.json")
 
 IGNORED_APPS = {
     "", "desktop", "program manager", "task switching", "start",
-    "windows explorer", "explorer.exe", "listrack.exe", "python.exe", "pythonw.exe",
+    "windows explorer", "explorer.exe", "explorer",
+    # Windows system processes
+    "applicationframehost", "applicationframehost.exe",
+    "runtimebroker", "runtimebroker.exe",
+    "shellexperiencehost", "shellexperiencehost.exe",
+    "startmenuexperiencehost", "startmenuexperiencehost.exe",
+    "searchhost", "searchhost.exe",
+    "searchindexer", "searchindexer.exe",
+    "taskhostw", "taskhostw.exe",
+    "sihost", "sihost.exe",
+    "ctfmon", "ctfmon.exe",
+    "fontdrvhost", "fontdrvhost.exe",
+    "dwm", "dwm.exe",
+    "csrss", "csrss.exe",
+    "winlogon", "winlogon.exe",
+    "services", "services.exe",
+    "lsass", "lsass.exe",
+    "smss", "smss.exe",
+    "svchost", "svchost.exe",
+    "conhost", "conhost.exe",
+    "dllhost", "dllhost.exe",
+    "spoolsv", "spoolsv.exe",
+    "wmiprvse", "wmiprvse.exe",
+    "audiodg", "audiodg.exe",
+    "sgrmbroker", "sgrmbroker.exe",
+    "securityhealthsystray", "securityhealthsystray.exe",
+    "textinputhost", "textinputhost.exe",
+    "systemsettings", "systemsettings.exe",
+    "registry",
+    "system",
 }
 
 # ─── Global State ───────────────────────────────────────────────────────────
@@ -241,7 +270,11 @@ def get_visible_applications():
         proc_name = _process_name_from_hwnd(hwnd)
         if proc_name:
             name = normalize_app_name(proc_name)
-            if name and name.lower() not in IGNORED_APPS:
+            # Skip very short names (likely system processes) and ignored apps
+            base = name.lower().replace(".exe", "").strip()
+            if len(base) < 3:
+                return True
+            if name and name.lower() not in IGNORED_APPS and base not in IGNORED_APPS:
                 apps.add(name)
         return True
 
