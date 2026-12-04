@@ -181,8 +181,8 @@ def authed_headers():
 
 app_usage = {}
 lock = threading.Lock()
-current_app = None
-current_app_start = None
+visible_apps = {}
+visible_apps_lock = threading.Lock()
 
 
 def normalize_app_name(name):
@@ -191,19 +191,66 @@ def normalize_app_name(name):
     return " ".join(str(name).split()).strip()
 
 
-def get_active_window_title():
-    if gw is None:
-        return None
+import ctypes
+from ctypes import wintypes
+
+
+def _process_name_from_hwnd(hwnd):
+    """Return the executable file name for the process owning hwnd."""
     try:
-        win = gw.getActiveWindow()
-        if win is None:
+        pid = wintypes.DWORD()
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == 0:
             return None
-        title = win.title or ""
-        if not title.strip():
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = ctypes.windll.kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value
+        )
+        if not handle:
             return None
-        return title.strip()
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(1024)
+            if ctypes.windll.kernel32.QueryFullProcessImageNameW(
+                handle, 0, buf, ctypes.byref(size)
+            ):
+                return os.path.basename(buf.value)
+            return None
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
     except Exception:
         return None
+
+
+def get_visible_applications():
+    """Return a set of normalized app names for all visible (non-minimized) windows."""
+    apps = set()
+
+    def callback(hwnd, _):
+        if not ctypes.windll.user32.IsWindowVisible(hwnd):
+            return True
+        if ctypes.windll.user32.IsIconic(hwnd):
+            return True
+        length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+        if length == 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        ctypes.windll.user32.GetWindowTextW(hwnd, buf, length + 1)
+        if not buf.value.strip():
+            return True
+        proc_name = _process_name_from_hwnd(hwnd)
+        if proc_name:
+            name = normalize_app_name(proc_name)
+            if name and name.lower() not in IGNORED_APPS:
+                apps.add(name)
+        return True
+
+    try:
+        EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        ctypes.windll.user32.EnumWindows(EnumWindowsProc(callback), 0)
+    except Exception:
+        pass
+    return apps
 
 
 def get_active_application_name():
@@ -317,37 +364,42 @@ def flush_loop():
 
 
 def tracking_loop():
-    global current_app, current_app_start
+    global visible_apps
 
     while running:
         now = time.time()
-        active = get_active_application_name()
-        app_name = normalize_app_name(active) if active else None
+        current_visible = get_visible_applications()
 
-        with lock:
-            if current_app is not None and current_app_start is not None:
-                elapsed_ms = (now - current_app_start) * 1000
-                if elapsed_ms > 0 and current_app not in IGNORED_APPS:
-                    entry = app_usage.setdefault(current_app, {"duration_ms": 0, "last_seen_ts": now})
-                    entry["duration_ms"] += elapsed_ms
-                    entry["last_seen_ts"] = now
+        with visible_apps_lock:
+            # Accumulate time for apps still visible
+            for app_name in list(visible_apps.keys()):
+                if app_name in current_visible:
+                    elapsed_ms = (now - visible_apps[app_name]) * 1000
+                    if elapsed_ms > 0:
+                        with lock:
+                            entry = app_usage.setdefault(app_name, {"duration_ms": 0, "last_seen_ts": now})
+                            entry["duration_ms"] += elapsed_ms
+                            entry["last_seen_ts"] = now
+                    visible_apps[app_name] = now
+                else:
+                    del visible_apps[app_name]
 
-            if app_name and app_name not in IGNORED_APPS:
-                current_app = app_name
-                current_app_start = now
-            else:
-                current_app = None
-                current_app_start = None
+            # Start tracking newly visible apps
+            for app_name in current_visible:
+                if app_name not in visible_apps:
+                    visible_apps[app_name] = now
 
         time.sleep(POLL_INTERVAL)
 
-    # Final flush on exit
-    with lock:
-        if current_app is not None and current_app_start is not None:
-            elapsed_ms = (time.time() - current_app_start) * 1000
-            if elapsed_ms > 0 and current_app not in IGNORED_APPS:
-                entry = app_usage.setdefault(current_app, {"duration_ms": 0, "last_seen_ts": time.time()})
-                entry["duration_ms"] += elapsed_ms
+    # Final flush
+    now = time.time()
+    with visible_apps_lock:
+        for app_name, start_time in list(visible_apps.items()):
+            elapsed_ms = (now - start_time) * 1000
+            if elapsed_ms > 0:
+                with lock:
+                    entry = app_usage.setdefault(app_name, {"duration_ms": 0, "last_seen_ts": now})
+                    entry["duration_ms"] += elapsed_ms
     flush_to_server()
 
 
