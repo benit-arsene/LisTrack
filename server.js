@@ -1662,7 +1662,7 @@ async function getAggregatedByDomain(date, userId) {
   const rows = await driver.all(
     `SELECT domain, ROUND(CAST(SUM("durationSeconds") / 60.0 AS NUMERIC), 6) AS "totalMinutes"
      FROM screen_time
-     WHERE date("timestamp") = ? AND user_id = ?
+     WHERE date("timestamp") = ? AND user_id = ? AND type = 'website'
      GROUP BY domain
      ORDER BY "totalMinutes" DESC`,
     [dateValue, userId || ""],
@@ -1789,7 +1789,7 @@ async function getAggregatedByDomainForPeriod(startDate, endDate, userId) {
   const rows = await driver.all(
     `SELECT domain, ROUND(CAST(SUM("durationSeconds") / 60.0 AS NUMERIC), 6) AS "totalMinutes"
      FROM screen_time
-     WHERE date("timestamp") >= ? AND date("timestamp") <= ? AND user_id = ?
+     WHERE date("timestamp") >= ? AND date("timestamp") <= ? AND user_id = ? AND type = 'website'
      GROUP BY domain
      ORDER BY "totalMinutes" DESC`,
     [startDate, endDate, userId || ""],
