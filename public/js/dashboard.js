@@ -853,28 +853,37 @@
         }
         row.appendChild(icon);
 
-        // App name
-        const nameEl = document.createElement('span');
-        nameEl.className = 'flex-1 min-w-0 text-sm font-medium text-gray-900 dark:text-gray-100 truncate';
-        nameEl.textContent = displayName;
-        row.appendChild(nameEl);
+         // App name + time + progress (contained in flex-1 like domains)
+         const infoContainer = document.createElement('div');
+         infoContainer.className = 'flex-1 min-w-0';
 
-         // Time
+         const nameRow = document.createElement('div');
+         nameRow.className = 'flex items-center justify-between mb-1';
+
+         const nameEl = document.createElement('span');
+         nameEl.className = 'app-name text-sm font-medium text-gray-900 dark:text-gray-100 truncate';
+         nameEl.textContent = displayName;
+         nameRow.appendChild(nameEl);
+
          const timeEl = document.createElement('span');
          timeEl.className = 'app-time flex-shrink-0 text-sm font-medium text-gray-600 dark:text-gray-400 ml-2 whitespace-nowrap';
-        timeEl.textContent = formatTime(item.totalMinutes);
-        row.appendChild(timeEl);
+         timeEl.textContent = formatTime(item.totalMinutes);
+         nameRow.appendChild(timeEl);
 
-        // Progress bar
-        const barContainer = document.createElement('div');
-        barContainer.className = 'relative w-full h-2 bg-gray-100 dark:bg-gray-700 rounded-full overflow-hidden flex-shrink-0 w-32';
-        const bar = document.createElement('div');
-        bar.className = 'progress-bar absolute inset-y-0 left-0 rounded-full ' + gradientClass;
-        const pct = maxMinutes > 0 ? (item.totalMinutes / maxMinutes) * 100 : 0;
-        bar.setAttribute('data-target', pct);
-        bar.style.width = '0%';
-        barContainer.appendChild(bar);
-        row.appendChild(barContainer);
+         infoContainer.appendChild(nameRow);
+
+         // Progress bar
+         const barContainer = document.createElement('div');
+         barContainer.className = 'relative w-full h-2 bg-gray-100 dark:bg-gray-700 rounded-full overflow-hidden';
+         const bar = document.createElement('div');
+         bar.className = 'progress-bar absolute inset-y-0 left-0 rounded-full ' + gradientClass;
+         const pct = maxMinutes > 0 ? (item.totalMinutes / maxMinutes) * 100 : 0;
+         bar.setAttribute('data-target', pct);
+         bar.style.width = '0%';
+         barContainer.appendChild(bar);
+         infoContainer.appendChild(barContainer);
+
+         row.appendChild(infoContainer);
 
         fragment.appendChild(row);
       });
