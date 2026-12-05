@@ -665,35 +665,37 @@
     let appAbortController = null;
     let appLastFetchId = 0;
 
-    async function fetchAppData() {
-      const list = document.getElementById('appList');
-      const emptyState = document.getElementById('appEmptyState');
-      if (!list || !emptyState) return;
+     async function fetchAppData({ silent = false } = {}) {
+       const list = document.getElementById('appList');
+       const emptyState = document.getElementById('appEmptyState');
+       if (!list || !emptyState) return;
 
-      if (appAbortController) {
-        appAbortController.abort();
-      }
-      appAbortController = new AbortController();
-      const fetchId = ++appLastFetchId;
+       if (appAbortController) {
+         appAbortController.abort();
+       }
+       appAbortController = new AbortController();
+       const fetchId = ++appLastFetchId;
 
-      list.innerHTML = '';
-      list.classList.add('hidden');
-      emptyState.classList.add('hidden');
+       if (!silent) {
+         list.innerHTML = '';
+         list.classList.add('hidden');
+         emptyState.classList.add('hidden');
 
-      const loadingHtml = `
-        <div class="px-6 py-8 text-center" id="appLoadingState">
-          <div class="inline-flex items-center gap-2 text-gray-500 dark:text-gray-400 text-sm">
-            <svg class="w-5 h-5 loading-spinner" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-            </svg>
-            <span>Loading applications...</span>
-          </div>
-        </div>
-      `;
-      list.insertAdjacentHTML('afterbegin', loadingHtml);
-      list.classList.remove('hidden');
+         const loadingHtml = `
+           <div class="px-6 py-8 text-center" id="appLoadingState">
+             <div class="inline-flex items-center gap-2 text-gray-500 dark:text-gray-400 text-sm">
+               <svg class="w-5 h-5 loading-spinner" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                 <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+               </svg>
+               <span>Loading applications...</span>
+             </div>
+           </div>
+         `;
+         list.insertAdjacentHTML('afterbegin', loadingHtml);
+         list.classList.remove('hidden');
+       }
 
-      try {
+       try {
         // Determine the date range from current period
         let url;
         if (currentPeriod === 'day') {
@@ -721,24 +723,25 @@
         if (fetchId !== appLastFetchId) return;
 
         renderAppList(data);
-      } catch (err) {
-        if (err.name === 'AbortError' || fetchId !== appLastFetchId) return;
-        console.error('[App] Fetch error:', err);
-        list.innerHTML = '';
-        emptyState.classList.add('hidden');
-        list.classList.remove('hidden');
-        const errorHtml = `
-          <div class="px-6 py-8 text-center" id="appErrorState">
-            <div class="inline-flex items-center gap-2 text-red-500 dark:text-red-400 text-sm mb-2">
-              <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" />
-              </svg>
-              <span>Failed to load applications.</span>
-            </div>
-          </div>
-        `;
-        list.insertAdjacentHTML('afterbegin', errorHtml);
-      }
+       } catch (err) {
+         if (err.name === 'AbortError' || fetchId !== appLastFetchId) return;
+         console.error('[App] Fetch error:', err);
+         if (silent) return;
+         list.innerHTML = '';
+         emptyState.classList.add('hidden');
+         list.classList.remove('hidden');
+         const errorHtml = `
+           <div class="px-6 py-8 text-center" id="appErrorState">
+             <div class="inline-flex items-center gap-2 text-red-500 dark:text-red-400 text-sm mb-2">
+               <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                 <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" />
+               </svg>
+               <span>Failed to load applications.</span>
+             </div>
+           </div>
+         `;
+         list.insertAdjacentHTML('afterbegin', errorHtml);
+       }
     }
 
     function renderAppList(data) {
@@ -1071,7 +1074,7 @@ updatePeriodButtons();
 
         // Also fetch application data
         if (!silent) {
-          void fetchAppData();
+void fetchAppData();
         }
       } catch (err) {
         if (!silent) {
@@ -1691,7 +1694,7 @@ updatePeriodButtons();
       if (currentPeriod === 'day') fetchGoals({ silent: true });
 
       // Silently update applications
-      void fetchAppData();
+      void fetchAppData({ silent: true });
     }
 
     // ─── Full Render ────────────────────────────────────────────────────────
@@ -1819,7 +1822,7 @@ updatePeriodButtons();
       }
 
       // Fetch application data on full render
-      void fetchAppData();
+      void fetchAppData({ silent: true });
     }
 
     function updateLastUpdated() {
@@ -2071,9 +2074,9 @@ updatePeriodButtons();
       });
 
       fetchData({ silent: false });
-      setInterval(() => { fetchData({ silent: true }); fetchMVData(); void fetchAppData(); }, 15_000);
+      setInterval(() => { fetchData({ silent: true }); fetchMVData(); void fetchAppData({ silent: true }); }, 15_000);
       document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) { fetchData({ silent: true }); fetchMVData(); void fetchAppData(); }
+        if (!document.hidden) { fetchData({ silent: true }); fetchMVData(); void fetchAppData({ silent: true }); }
       });
     });
   
