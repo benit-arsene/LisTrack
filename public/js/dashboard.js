@@ -619,9 +619,9 @@
         row.className = 'px-6 py-3 flex items-center gap-4 rank-item';
         row.setAttribute('data-domain', String(item.domain));
 
-        // Rank
-        const rankEl = document.createElement('span');
-        rankEl.className = 'flex-shrink-0 w-6 text-sm font-semibold text-gray-300 dark:text-gray-600 text-right';
+         // Rank
+         const rankEl = document.createElement('span');
+         rankEl.className = 'app-rank flex-shrink-0 w-6 text-sm font-semibold text-gray-300 dark:text-gray-600 text-right';
         rankEl.textContent = String(index + 1);
         row.appendChild(rankEl);
 
@@ -785,10 +785,39 @@
       emptyState.classList.add('hidden');
       list.classList.remove('hidden');
 
-      const maxMinutes = apps.length > 0 ? apps[0].totalMinutes : 0;
-      const visibleApps = apps.slice(0, appVisibleCount);
+       const maxMinutes = apps.length > 0 ? apps[0].totalMinutes : 0;
+       const visibleApps = apps.slice(0, appVisibleCount);
 
-      const fragment = document.createDocumentFragment();
+       // Check if we can update in place (same app set, no structural change)
+       const existingRows = list.querySelectorAll('[data-app]');
+       const sameStructure = existingRows.length === visibleApps.length &&
+         Array.from(existingRows).every((row, i) => row.getAttribute('data-app') === String(visibleApps[i].app_name));
+
+       if (sameStructure) {
+         // Update in place without clearing/rebuilding
+         visibleApps.forEach((item, index) => {
+           const row = existingRows[index];
+           const timeEl = row.querySelector('.app-time');
+           if (timeEl) timeEl.textContent = formatTime(item.totalMinutes);
+           const bar = row.querySelector('.progress-bar');
+           if (bar) {
+             const pct = maxMinutes > 0 ? (item.totalMinutes / maxMinutes) * 100 : 0;
+             bar.style.width = pct + '%';
+           }
+           const rankEl = row.querySelector('.app-rank');
+           if (rankEl) rankEl.textContent = String(index + 1);
+         });
+         // Update metric cards
+         if (totalAppsEl) totalAppsEl.textContent = totalApps;
+         if (totalAppTimeEl) totalAppTimeEl.textContent = formatTime(totalMinutes) || '0 min';
+         if (countEl) countEl.textContent = totalApps > 10
+           ? `${totalApps} total · showing ${Math.min(appVisibleCount, apps.length)} of ${totalApps}`
+           : `${totalApps} app${totalApps !== 1 ? 's' : ''}`;
+         return;
+       }
+
+       // Full rebuild (structure changed)
+       const fragment = document.createDocumentFragment();
       visibleApps.forEach((item, index) => {
         const displayName = getDisplayNameForApp(item.app_name);
         const gradientClass = getGradientClass(index);
@@ -830,9 +859,9 @@
         nameEl.textContent = displayName;
         row.appendChild(nameEl);
 
-        // Time
-        const timeEl = document.createElement('span');
-        timeEl.className = 'flex-shrink-0 text-sm font-medium text-gray-600 dark:text-gray-400 ml-2 whitespace-nowrap';
+         // Time
+         const timeEl = document.createElement('span');
+         timeEl.className = 'app-time flex-shrink-0 text-sm font-medium text-gray-600 dark:text-gray-400 ml-2 whitespace-nowrap';
         timeEl.textContent = formatTime(item.totalMinutes);
         row.appendChild(timeEl);
 
