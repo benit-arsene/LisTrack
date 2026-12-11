@@ -187,13 +187,23 @@ def get_access_token():
         load_token()
     if credentials is None or not credentials.valid:
         if credentials and credentials.expired and credentials.refresh_token:
-            try:
-                credentials.refresh(GoogleRequest())
-                save_token(credentials)
-                return credentials.token
-            except Exception:
-                clear_token()
-                return None
+            # Retry refresh a few times (network may not be ready on boot)
+            for attempt in range(3):
+                try:
+                    credentials.refresh(GoogleRequest())
+                    save_token(credentials)
+                    return credentials.token
+                except Exception as e:
+                    err_str = str(e).lower()
+                    # Only clear token on auth errors (invalid_grant), not network errors
+                    if "invalid_grant" in err_str or "invalid_token" in err_str or "revoked" in err_str:
+                        clear_token()
+                        return None
+                    # Network error — wait and retry
+                    if attempt < 2:
+                        time.sleep(2 ** attempt * 2)  # 2s, 4s
+            # All retries failed (likely network) — keep token, return None without clearing
+            return None
         return None
     return credentials.token
 
@@ -389,11 +399,19 @@ def flush_to_server():
             print(f"[lisTrack] Failed to send {payload['app_name']}: {e}")
 
 
-def flush_loop():
+def token_refresh_loop():
+    """Background thread that retries token refresh if not signed in but token file exists."""
     while running:
-        time.sleep(FLUSH_INTERVAL)
-        if running:
-            flush_to_server()
+        time.sleep(60)  # Check every minute
+        if not running:
+            break
+        if not get_access_token() and os.path.exists(TOKEN_FILE):
+            # Token exists but refresh failed (likely network) — retry
+            token = get_access_token()
+            if token:
+                if icon:
+                    icon.title = "LisTrack — Signed in"
+                start_tracking()
 
 
 def tracking_loop():
@@ -465,8 +483,14 @@ def do_oauth_login():
             scopes=GOOGLE_SCOPES,
             autogenerate_code_verifier=True,
         )
-        creds = flow.run_local_server(host="127.0.0.1", port=0, open_browser=True,
-                                      success_message="You are signed in to LisTrack. You can close this window.")
+        creds = flow.run_local_server(
+            host="127.0.0.1",
+            port=0,
+            open_browser=True,
+            prompt="consent",
+            access_type="offline",
+            success_message="You are signed in to LisTrack. You can close this window.",
+        )
         save_token(creds)
 
         # Update tray title (pystray is thread-safe for this)
@@ -616,12 +640,20 @@ def main():
     icon = tray_icon
 
     # Set initial tray title
+    token_exists = os.path.exists(TOKEN_FILE)
     if get_access_token():
         icon.title = "LisTrack — Signed in"
         start_tracking()
     else:
         icon.title = "LisTrack — Not signed in"
-        _show_login()
+        # Only show login window if no token was ever saved
+        # (don't prompt on network-related refresh failures)
+        if not token_exists:
+            _show_login()
+
+    # Start background token refresh retry (for network failures on boot)
+    refresh_thread = threading.Thread(target=token_refresh_loop, daemon=True)
+    refresh_thread.start()
 
     # pystray runs on the MAIN thread and blocks here
     tray_icon.run()
